@@ -197,7 +197,7 @@ final class Gpu {
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
-                    remember(c, home, a.driver);
+                    remember(c, home, a);
                     if (device == Device.PHONE || device == Device.PAD) {
                         try {
                             File root = new File(home, "root");
@@ -282,7 +282,7 @@ final class Gpu {
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 boolean ended = end(p);
                 if (up) {
-                    remember(c, home, a.driver);
+                    remember(c, home, a);
                     return a.probe;
                 }
                 if (!ended) break;
@@ -318,12 +318,19 @@ final class Gpu {
         String name() {
             return driver.label + (adapt ? " through the 1.3 adapter" : "");
         }
+
+        String mode() {
+            return adapt ? "adapt" : small ? "small" : "";
+        }
     }
 
     private static List<Attempt> attempts(Context c, File home, Device device) {
         boolean shim = new File(c.getApplicationInfo().nativeLibraryDir, SHIM).isFile();
         boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
-        return attempts(device, drivers(c, home), shim, appsOnly, cpuAllowed(c, home));
+        List<Attempt> order = attempts(device, drivers(c, home), shim, appsOnly, cpuAllowed(c, home));
+        if (home != null)
+            promoteRemembered(order, Kernel.lines(new File(home, DRIVER)), stamp(c));
+        return order;
     }
 
     /** Without the attempts that leave iOS drawn on the CPU (a host for the wallpapers alone), unless allowed. */
@@ -331,6 +338,20 @@ final class Gpu {
         List<Attempt> order = attempts(device, drivers, shim, appsOnly);
         if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
         return order;
+    }
+
+    static void promoteRemembered(List<Attempt> order, List<String> record, String currentStamp) {
+        if (order.isEmpty() || record.size() < 3 || !currentStamp.equals(record.get(1))) return;
+        String savedDriver = record.get(0), savedMode = record.get(2);
+        if (savedMode.isEmpty() || !order.get(0).driver.id.equals(savedDriver)) return;
+        for (int i = 1; i < order.size(); i++) {
+            Attempt a = order.get(i);
+            if (a.driver.id.equals(savedDriver) && a.mode().equals(savedMode)) {
+                order.remove(i);
+                order.add(0, a);
+                return;
+            }
+        }
     }
 
     static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly) {
@@ -393,7 +414,7 @@ final class Gpu {
             available.add(0, Driver.TURNIP);
         } else if (home != null) {
             List<String> saved = Kernel.lines(new File(home, DRIVER));
-            if (saved.size() == 2 && currentStamp.equals(saved.get(1))) {
+            if (saved.size() >= 2 && currentStamp.equals(saved.get(1))) {
                 for (Driver d : available) {
                     if (d.id.equals(saved.get(0))) {
                         available.remove(d);
@@ -413,12 +434,13 @@ final class Gpu {
     static boolean preferTurnip(File home, String stamp, Device device, boolean preferSoc) {
         List<String> record = home != null ? Kernel.lines(new File(home, DRIVER))
                 : java.util.Collections.emptyList();
-        if (preferSoc && (record.size() != 2 || !stamp.equals(record.get(1)))) return true;
-        if (record.equals(java.util.Arrays.asList("turnip", stamp))) return true;
+        boolean stamped = record.size() >= 2 && stamp.equals(record.get(1));
+        if (preferSoc && !stamped) return true;
+        if (stamped && "turnip".equals(record.get(0))) return true;
         // The probe only creates a device. It can still be lost drawing the first
         // login frame. Check the previous boot's first 64 KiB before clearing it.
         return home != null && device == Device.MAC
-                && record.equals(java.util.Arrays.asList("system", stamp))
+                && stamped && "system".equals(record.get(0))
                 && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
     }
 
@@ -444,10 +466,11 @@ final class Gpu {
         return o;
     }
 
-    /** Records the driver that took the device, with this package's and this system's stamp. */
-    private static void remember(Context c, File home, Driver drv) {
+    /** Records the attempt that took the device, with this package's and this system's stamp. */
+    private static void remember(Context c, File home, Attempt a) {
         if (home == null) return;
-        String record = drv.id + "\n" + stamp(c) + "\n";
+        String mode = a.mode();
+        String record = a.driver.id + "\n" + stamp(c) + "\n" + (mode.isEmpty() ? "" : mode + "\n");
         try (OutputStream out = new FileOutputStream(new File(home, DRIVER))) {
             out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (IOException e) {

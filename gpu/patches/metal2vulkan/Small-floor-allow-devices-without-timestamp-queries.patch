@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LensusCode <lensus499@gmail.com>
+Date: Tue, 15 Dec 2026 12:38:15 -0400
+Subject: [PATCH] Small floor: allow devices without timestamp queries
+
+PanVK on Valhall JM GPUs (v7, e.g. Mali-G57 MC2) does not expose graphics/compute timestamp queries (timestampComputeAndGraphics = 0, timestampValidBits = 0).
+
+Allow devices lacking timestamp queries under M2V_SMALL_FLOOR instead of rejecting them at the floor: record capabilities.timestamps from the Vulkan limits, leave calibrated timestamp extensions disabled, initialize StampPools in its disabled state so command buffers run untimed without creating VK_QUERY_TYPE_TIMESTAMP pools, and skip opt-in pass_trace sampling when timestamps are absent.
+
+Upstream-Status: Pending
+Signed-off-by: LensusCode <lensus499@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |  5 ++-
+ crates/metal2vulkan-runtime/src/device.rs     | 24 ++++++++++----
+ crates/metal2vulkan-runtime/src/floor.rs      | 33 ++++++++++++++-----
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 24 ++++++++++++++
+ crates/metal2vulkan-runtime/src/times.rs      |  9 +++++
+ 5 files changed, 79 insertions(+), 16 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index cfd58810a61e48c88768afafede1f6b3f0123793..735498c94dab2c819764fc4de2828ac133fd7b0f 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1546,7 +1546,10 @@ impl Building {
+         let command = recorder.next(&core.device)?;
+         if !self.started {
+             self.started = true;
+-            self.gpu.trace = crate::pass_trace::Trace::sample(&core.device);
++            self.gpu.trace = core
++                .timestamps
++                .then(|| crate::pass_trace::Trace::sample(&core.device))
++                .flatten();
+             self.stamps = core.stamps.take(&core.device, &core.counters);
+             match self.stamps {
+                 Some(pair) => times::write_start(&core.device, command, pair.pool, pair.first),
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index fe1bdb08e48398aa8624c9218ad6f972cec69adc..df2df1f0482747ade9445727d79fa91967d43af6 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -554,6 +554,8 @@ pub(crate) struct Core {
+     pub(crate) work: Work,
+     pub(crate) done: Done,
+     pub(crate) reaper: Reaper,
++    /// Whether the device supports timestamp queries on its graphics/compute queue.
++    pub(crate) timestamps: bool,
+     /// The timestamp pools every command buffer takes its pair of queries from.
+     pub(crate) stamps: StampPools,
+     /// The occlusion query pools command buffers take their visibility results' queries from.
+@@ -1094,11 +1096,16 @@ impl Device {
+             properties.properties.limits.timestamp_period,
+             families[family as usize].timestamp_valid_bits,
+         );
+-        let calibrated = crate::times::CalibratedTimestamps::load(
+-            vk_instance,
+-            &device,
+-            &capabilities.extensions,
+-        );
++        let calibrated = capabilities
++            .timestamps
++            .then(|| {
++                crate::times::CalibratedTimestamps::load(
++                    vk_instance,
++                    &device,
++                    &capabilities.extensions,
++                )
++            })
++            .flatten();
+         let coherence = crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom);
+         // SAFETY: the device was made from `raw` with `capabilities.extensions`.
+         let imports = unsafe {
+@@ -1350,7 +1357,12 @@ impl Device {
+             work,
+             done,
+             reaper,
+-            stamps: StampPools::new(),
++            timestamps: capabilities.timestamps,
++            stamps: if capabilities.timestamps {
++                StampPools::new()
++            } else {
++                StampPools::disabled()
++            },
+             occlusion: OcclusionPools::new(),
+             buffer_sets: crate::bound::SetPools::new(crate::bound::Kind::Buffers),
+             input_sets: crate::bound::SetPools::new(crate::bound::Kind::Inputs),
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 7f0d461bf9246c6c56d15feaf3e2e2351b4c243f..36b6d6bc3cbb5685a8116cdd7bb82c83e6381a64 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1554,6 +1554,10 @@ pub struct Capabilities {
+     pub extensions: Vec<&'static CStr>,
+     /// The first queue family with graphics and compute, whose timestamps the floor checked.
+     pub queue_family: u32,
++    /// Whether the device supports graphics/compute timestamp queries on [`queue_family`].
++    /// Always true under the standard floor; may be false under [`small`] (e.g. Mali JM queues
++    /// under PanVK v7), in which case command buffers run untimed without creating timestamp pools.
++    pub timestamps: bool,
+     /// The device's memory types and heaps, for device creation to choose from.
+     pub memory: vk::PhysicalDeviceMemoryProperties,
+     /// What an indirect command buffer's execution may take, where device creation enables
+@@ -1593,6 +1597,7 @@ impl std::fmt::Debug for Capabilities {
+             .field("driver_bugs", &self.driver_bugs)
+             .field("extensions", &self.extensions)
+             .field("queue_family", &self.queue_family)
++            .field("timestamps", &self.timestamps)
+             .field("indirect_commands", &self.indirect_commands)
+             .field("constant_views", &self.constant_views)
+             .finish_non_exhaustive()
+@@ -1958,6 +1963,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         }
+     }
+     for (name, value, needed) in limits(device) {
++        if small && name == "timestampComputeAndGraphics" {
++            continue;
++        }
+         let needed = if small && name.starts_with("maxComputeWorkGroup") {
+             needed.min(SMALL_WORKGROUP)
+         } else {
+@@ -1978,7 +1986,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     });
+     match family {
+         None => missing.push(Missing::QueueFamily),
+-        Some((_, family)) if family.timestamp_valid_bits < TIMESTAMP_BITS => {
++        Some((_, family)) if !small && family.timestamp_valid_bits < TIMESTAMP_BITS => {
+             missing.push(Missing::Limit {
+                 name: "timestampValidBits",
+                 device: family.timestamp_valid_bits,
+@@ -1991,9 +1999,11 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     if let Err(lacking) = choose(&device.memory, u32::MAX) {
+         missing.extend(lacking);
+     }
+-    let Some((queue_family, _)) = family.filter(|_| missing.is_empty()) else {
++    let Some((queue_family, family_props)) = family.filter(|_| missing.is_empty()) else {
+         return Err(BelowFloor { missing });
+     };
++    let timestamps = device.limits.timestamp_compute_and_graphics == vk::TRUE
++        && family_props.timestamp_valid_bits >= TIMESTAMP_BITS;
+     for feature in (OPTIONAL.iter().chain(PORTABILITY_STATED))
+         .chain(LOGIC_OPS)
+         .chain(DUAL_SOURCE_BLENDS)
+@@ -2158,17 +2168,22 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             )
+             .copied()
+             .chain(
+-                CALIBRATED_TIMESTAMP_EXTENSIONS
+-                    .into_iter()
+-                    .zip(&device.time_domains)
+-                    .find(|(extension, domains)| {
+-                        listed(extension)
+-                            && TIME_DOMAINS.iter().all(|domain| domains.contains(domain))
++                timestamps
++                    .then(|| {
++                        CALIBRATED_TIMESTAMP_EXTENSIONS
++                            .into_iter()
++                            .zip(&device.time_domains)
++                            .find(|(extension, domains)| {
++                                listed(extension)
++                                    && TIME_DOMAINS.iter().all(|domain| domains.contains(domain))
++                            })
++                            .map(|(extension, _)| extension)
+                     })
+-                    .map(|(extension, _)| extension),
++                    .flatten(),
+             )
+             .collect(),
+         queue_family,
++        timestamps,
+         memory: device.memory,
+         indirect_commands,
+         constant_views: kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS),
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index c808ad78e1a586b9376396e8e894668983f03603..9dc71d6f26f973e18838fe4d18dd3d62811713cb 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -510,6 +510,30 @@ fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_o
+         capabilities.features.vulkan12.shader_output_layer,
+         vk::FALSE
+     );
++    assert!(capabilities.timestamps);
++}
++
++#[test]
++fn the_small_floor_takes_a_device_without_timestamps() {
++    let mut device = at_the_floor();
++    device.limits.timestamp_compute_and_graphics = vk::FALSE;
++    device.families[0].timestamp_valid_bits = 0;
++    let below = crate::floor::decide_under(&device, false).expect_err("under the floor");
++    let named: Vec<String> = below.missing.iter().map(|m| format!("{m:?}")).collect();
++    assert_eq!(named.len(), 2, "{named:?}");
++    assert!(named[0].contains("timestampComputeAndGraphics"), "{named:?}");
++    assert!(named[1].contains("timestampValidBits"), "{named:?}");
++    let capabilities =
++        crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!capabilities.timestamps);
++    assert!(
++        !capabilities
++            .extensions
++            .contains(&ash::khr::calibrated_timestamps::NAME)
++            && !capabilities
++                .extensions
++                .contains(&ash::ext::calibrated_timestamps::NAME)
++    );
+ }
+ 
+ #[test]
+diff --git a/crates/metal2vulkan-runtime/src/times.rs b/crates/metal2vulkan-runtime/src/times.rs
+index d27eee5b0509f858a02d818cfff6f5ccdc3c56a9..c4da4730d34f359fc3e207ed4f712b490151bf27 100644
+--- a/crates/metal2vulkan-runtime/src/times.rs
++++ b/crates/metal2vulkan-runtime/src/times.rs
+@@ -455,6 +455,15 @@ impl StampPools {
+         }
+     }
+ 
++    pub(crate) fn disabled() -> StampPools {
++        StampPools {
++            state: Mutex::new(PoolsState {
++                refused: true,
++                ..PoolsState::default()
++            }),
++        }
++    }
++
+     /// A free pair, both its queries reset: one given back, else the next of the newest pool, else
+     /// the first of a new pool; `None` where every pair is taken and the device refuses a pool, or
+     /// refused one before. A new pool is counted ([`Gauge::TimestampPools`]).

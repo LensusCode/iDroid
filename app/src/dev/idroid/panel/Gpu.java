@@ -168,6 +168,7 @@ final class Gpu {
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
             log.delete();
+            boolean timedOut = false;
             for (Attempt a : order) {
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
@@ -197,7 +198,7 @@ final class Gpu {
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
-                    remember(c, home, a);
+                    remember(c, home, a, !timedOut);
                     if (device == Device.PHONE || device == Device.PAD) {
                         try {
                             File root = new File(home, "root");
@@ -214,6 +215,7 @@ final class Gpu {
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
+                if (p.isAlive()) timedOut = true;
                 boolean ended = end(p);
                 Log.w(TAG, "the GPU's host did not start with " + a.name());
                 // One that has not ended may still hold the socket: no other is tried.
@@ -274,15 +276,17 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         log.delete();
         try {
+            boolean timedOut = false;
             for (Attempt a : attempts(c, home, Device.current(c))) {
                 List<String> cmd = a.command(c, host);
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
                 Process p = launch(cmd, dir, log, a.small);
                 boolean up = listens(p, log, from, SOCKET + "-probe");
+                if (!up && p.isAlive()) timedOut = true;
                 boolean ended = end(p);
                 if (up) {
-                    remember(c, home, a);
+                    remember(c, home, a, !timedOut);
                     return a.probe;
                 }
                 if (!ended) break;
@@ -466,11 +470,15 @@ final class Gpu {
         return o;
     }
 
+    static String formatRecord(Attempt a, String stamp, boolean persistMode) {
+        String mode = persistMode ? a.mode() : "";
+        return a.driver.id + "\n" + stamp + "\n" + (mode.isEmpty() ? "" : mode + "\n");
+    }
+
     /** Records the attempt that took the device, with this package's and this system's stamp. */
-    private static void remember(Context c, File home, Attempt a) {
+    private static void remember(Context c, File home, Attempt a, boolean persistMode) {
         if (home == null) return;
-        String mode = a.mode();
-        String record = a.driver.id + "\n" + stamp(c) + "\n" + (mode.isEmpty() ? "" : mode + "\n");
+        String record = formatRecord(a, stamp(c), persistMode);
         try (OutputStream out = new FileOutputStream(new File(home, DRIVER))) {
             out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (IOException e) {

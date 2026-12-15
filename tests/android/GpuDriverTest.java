@@ -74,6 +74,18 @@ public class GpuDriverTest {
                 Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.PANVK), true, false);
         Gpu.promoteRemembered(overridden, Arrays.asList("panvk", "current", "small"), "current");
         checkAttempt(overridden.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+
+        // A transient startup timeout does not persist a reduced mode, so the next boot
+        // retries the full floor and recovers once the temporary failure clears.
+        Gpu.Attempt adaptedAttempt = systemAdapt.get(0);
+        if (!Gpu.formatRecord(adaptedAttempt, "current", true).equals("system\ncurrent\nadapt\n"))
+            throw new AssertionError("expected persisted adapt mode");
+        String afterTimeout = Gpu.formatRecord(adaptedAttempt, "current", false);
+        if (!afterTimeout.equals("system\ncurrent\n"))
+            throw new AssertionError("timeout must not persist reduced mode: " + afterTimeout);
+        List<Gpu.Attempt> recovered = Gpu.attempts(Device.PHONE, system, true, false);
+        Gpu.promoteRemembered(recovered, Arrays.asList(afterTimeout.trim().split("\n")), "current");
+        checkAttempt(recovered.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
     }
 
     public static void main(String[] args) throws Exception {
